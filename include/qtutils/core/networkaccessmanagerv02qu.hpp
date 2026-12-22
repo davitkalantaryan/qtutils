@@ -42,7 +42,9 @@ public:
     AccessManager();
 
     Reply* AnyRestCall(const TypeRestCall& a_restCallFnc);
+    Reply* AnyRestCall(bool a_isSingleton,const TypeRestCall& a_restCallFnc);
     Reply* AnyRestCall(int a_timeoutMs, const TypeRestCall& a_restCallFnc);
+    Reply* AnyRestCall(int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc);
     void RestartNetAccessManager();
     void StopAndCleanNetAccessManager();
     QNetworkAccessManager* pQtNetAccessMngr()const noexcept;
@@ -68,6 +70,8 @@ public:
     QNetworkReply* qtNetworkReply()const noexcept;
     int timeoutMs()const noexcept;
     bool isTimedOut()const noexcept;
+    bool isSingleton()const noexcept;
+    bool isPending()const noexcept;
     void MakeThisCallBlockExit()noexcept;
 
 private:
@@ -77,7 +81,7 @@ signals:
 public:
     ~Reply() override;  // don't panic it is deleted automatically :)
 private:
-    Reply(AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, QNetworkReply* CPPUTILS_ARG_NN a_pQtNetReply, int a_timeoutMs);
+    Reply(AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc);
 
 private:
     Reply_p* const      m_data_p;

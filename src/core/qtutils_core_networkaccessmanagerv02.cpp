@@ -12,12 +12,17 @@
 #include <cinternal/bistateflags.h>
 #include <cinternal/disable_compiler_warnings.h>
 #include <stdexcept>
+#include <atomic>
+#include <vector>
+#include <utility>
 #include <qtutils/disable_utils_warnings.h>
 #include <QMetaObject>
 #include <QTimer>
 #include <QEvent>
 #include <QEventLoop>
 #include <QCoreApplication>
+#include <QPointer>
+#include <QThread>
 #include <cinternal/undisable_compiler_warnings.h>
 
 
@@ -29,9 +34,10 @@ class CPPUTILS_DLL_PRIVATE QuCoreNetReplyArgV02_p
 public:
     bool Reset() noexcept;
 private:
-    ::qtutils::core::network::Reply*    m_pReply;
-    int                                 m_count;
+    QPointer<::qtutils::core::network::Reply> m_pReply;
+    ::std::atomic<int>                  m_count;
     friend class ::QuCoreNetReplyArgV02;
+    friend class Reply_p;
 };
 
 
@@ -85,6 +91,7 @@ public:
     AccessManager_p* const          m_pParentAccessMngr;
     QNetworkReply*                  m_pQtNetReply;
     const int                       m_timeoutMs;
+    TypeRestCall                    m_restCallFnc;
     QMetaObject::Connection         m_connFinished;
     QMetaObject::Connection         m_connTimeout;
     QTimer                          m_timeoutTimer;
@@ -94,13 +101,23 @@ public:
         abortOrFinishCalled,
         finishEmitted,
         blockExit,
+        isSingleton,
         hasRealFinish,
-        cleanDone
+        cleanDone,
+        started,
+        active,
+        starting,
+        completing,
+        abortRequested
     )m_flagsBS;
 
 public:
     ~Reply_p();
-    Reply_p(Reply* CPPUTILS_ARG_NN a_pParent,AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, QNetworkReply* CPPUTILS_ARG_NN a_pQtNetReply, int a_timeoutMs);
+    Reply_p(Reply* CPPUTILS_ARG_NN a_pParent,AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc);
+
+    inline void StartInline(bool a_deferred);
+    inline void CompleteInline(bool a_abort, bool a_timeout, bool a_realFinish);
+    inline void ReleaseActiveInline() noexcept;
 
     inline void DisconnectAllConnectionsInline();
     inline void EmitFinishedInline();
@@ -125,13 +142,23 @@ public:
     Reply_p*                m_pFirst;
     Reply_p*                m_pLast;
     int                     m_exitTimeoutMs;
+    int                     m_callbackDepth = 0;
+    int                     m_activeCalls = 0;
     CPPUTILS_BISTATE_FLAGS_UN(
-        quitOngoing
+        quitOngoing,
+        singletonActive,
+        dispatchPosted,
+        dispatchRunning
     )m_flagsBS;
 
 public:
     AccessManager_p();
 
+    inline void CheckOwnerThreadInline()const;
+    inline Reply_p* NextPendingInline()const noexcept;
+    inline void SchedulePendingInline();
+    inline void DispatchPendingInline();
+    inline void AbortPendingRepliesInline(bool a_includeBlockExit);
     inline void DestroyQtNetAccessManagerInline();
 
 private:
@@ -144,6 +171,23 @@ private:
 
 /*///////////////////////////////////////////////////////////////////////////////////////////////////////////////*/
 
+// A request cancelled before it starts has no actual QNetworkReply.
+// Give existing finished handlers a valid reply with a meaningful error.
+class CPPUTILS_DLL_PRIVATE PendingErrorReply final : public QNetworkReply
+{
+public:
+    PendingErrorReply(QNetworkReply::NetworkError a_error, const QString& a_text)
+    {
+        open(QIODevice::ReadOnly);
+        setError(a_error,a_text);
+        setFinished(true);
+    }
+    void abort() override {}
+protected:
+    qint64 readData(char*,qint64) override { return -1; }
+};
+
+
 static inline void DisconnectMetaConnectionInline(QMetaObject::Connection* CPPUTILS_ARG_NN a_pMetaConn){
     if(*a_pMetaConn){
         QObject::disconnect(*a_pMetaConn);
@@ -155,11 +199,17 @@ static inline void DisconnectMetaConnectionInline(QMetaObject::Connection* CPPUT
 inline void Reply_p::DisconnectAllConnectionsInline(){
     DisconnectMetaConnectionInline(&m_connTimeout);
     DisconnectMetaConnectionInline(&m_connFinished);
+    m_timeoutTimer.stop();
 }
 
 
 inline void Reply_p::EmitFinishedInline(){
     if(m_flagsBS.rd.finishEmitted_false){
+        AccessManager_p* const pAccessMngr = m_pParentAccessMngr;
+        const RaiiDeleter aCallbackDone([pAccessMngr](){
+            --pAccessMngr->m_callbackDepth;
+        });
+        ++pAccessMngr->m_callbackDepth;
         m_flagsBS.wr.finishEmitted = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
         emit m_pParent->finished(m_finishArg);
     }
@@ -174,11 +224,68 @@ inline void Reply_p::AbortInline(){
 }
 
 
+inline void Reply_p::ReleaseActiveInline() noexcept
+{
+    if(m_flagsBS.rd.active_true){
+        m_flagsBS.wr.active = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        --m_pParentAccessMngr->m_activeCalls;
+        if(m_flagsBS.rd.isSingleton_true){
+            m_pParentAccessMngr->m_flagsBS.wr.singletonActive = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        }
+    }
+}
+
+
+inline void Reply_p::CompleteInline(bool a_abort, bool a_timeout, bool a_realFinish)
+{
+    if(m_flagsBS.rd.cleanDone_true || m_flagsBS.rd.finishEmitted_true || m_flagsBS.rd.completing_true){
+        return;
+    }
+    if(m_flagsBS.rd.starting_true){
+        // A factory can reenter the event loop before returning its reply.
+        if(a_abort){ m_flagsBS.wr.abortRequested = CPPUTILS_BISTATE_MAKE_BITS_TRUE; }
+        return;
+    }
+
+    m_flagsBS.wr.completing = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    AccessManager_p* const pAccessMngr = m_pParentAccessMngr;
+    ++pAccessMngr->m_callbackDepth;
+    const RaiiDeleter aDone([pAccessMngr](){
+        --pAccessMngr->m_callbackDepth;
+        pAccessMngr->SchedulePendingInline();
+    });
+    m_flagsBS.wr.blockExit = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+    if(a_timeout){ m_flagsBS.wr.hasTimeout = CPPUTILS_BISTATE_MAKE_BITS_TRUE; }
+    if(a_realFinish){ m_flagsBS.wr.hasRealFinish = CPPUTILS_BISTATE_MAKE_BITS_TRUE; }
+    DisconnectAllConnectionsInline();
+    m_restCallFnc = TypeRestCall();
+
+    if(!m_pQtNetReply){
+        m_pQtNetReply = new PendingErrorReply(QNetworkReply::OperationCanceledError,
+                                             QStringLiteral("Request cancelled before start"));
+    }
+    // Keep the exclusive slot occupied through abort() and finished callbacks.
+    const QPointer<Reply> pGuard(m_pParent);
+    if(a_abort){ AbortInline(); }
+    if(!pGuard || m_flagsBS.rd.cleanDone_true){ return; }
+    m_flagsBS.wr.abortOrFinishCalled = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    const RaiiDeleter aRelease([this,pGuard](){
+        if(pGuard && m_flagsBS.rd.cleanDone_false){
+            ReleaseActiveInline();
+            ResetInline();
+        }
+    });
+    EmitFinishedInline();
+}
+
+
 inline void Reply_p::ResetInline() noexcept
 {
     QuCoreNetReplyArgV02_p* const pShrdPtr = m_finishArg.m_data_p;
-    if(pShrdPtr){
-        pShrdPtr->Reset();
+    // Release the internal reference exactly once, even during shutdown.
+    m_finishArg.m_data_p = nullptr;
+    if(pShrdPtr && pShrdPtr->Reset()){
+        delete pShrdPtr;
     }
 }
 
@@ -193,7 +300,13 @@ inline void Reply_p::CleanDataInline() noexcept
     DisconnectAllConnectionsInline();
     QuCoreNetReplyArgV02_p* const pShrdMem = m_finishArg.m_data_p;
     m_finishArg.m_data_p = nullptr;
-    delete pShrdMem;
+    if(pShrdMem){
+        // Defensive cleanup if Reply is destroyed before normal completion.
+        pShrdMem->m_pReply.clear();
+        if(pShrdMem->Reset()){
+            delete pShrdMem;
+        }
+    }
     if(m_prev){
         m_prev->m_next = this->m_next;
     }
@@ -208,54 +321,157 @@ inline void Reply_p::CleanDataInline() noexcept
         // this is last one
         m_pParentAccessMngr->m_pLast = this->m_prev;
     }
-    delete m_pQtNetReply;
+    // Explicit deletion of an active wrapper must not let a singleton overlap
+    // a request that is still in flight. Normal completion releases this earlier.
+    if(m_flagsBS.rd.active_true && m_pQtNetReply && !m_pQtNetReply->isFinished()){
+        m_pQtNetReply->abort();
+    }
+    ReleaseActiveInline();
+    m_restCallFnc = TypeRestCall();
+    // QNetworkReply may still be emitting finished(). Do not delete it directly.
+    QNetworkReply* const pQtNetReply = m_pQtNetReply;
+    m_pQtNetReply = nullptr;
+    if(pQtNetReply){
+        pQtNetReply->deleteLater();
+    }
     if(m_pParentAccessMngr->m_flagsBS.rd.quitOngoing_true){
         NetStopEvent* const pStpEvnt = new NetStopEvent();
         QCoreApplication::postEvent(&(m_pParentAccessMngr->m_finalLoop),pStpEvnt);
+    }
+    else{
+        m_pParentAccessMngr->SchedulePendingInline();
+    }
+}
+
+
+inline void AccessManager_p::CheckOwnerThreadInline()const
+{
+    if(QThread::currentThread()!=m_finalLoop.thread()){
+        throw ::std::runtime_error("AccessManager called from a non-owning thread");
+    }
+}
+
+
+inline Reply_p* AccessManager_p::NextPendingInline()const noexcept
+{
+    if(m_flagsBS.rd.quitOngoing_true || !m_pQtNetAccessManager || m_flagsBS.rd.singletonActive_true){
+        return nullptr;
+    }
+    Reply_p* pNormal = nullptr;
+    for(Reply_p* pReply=m_pFirst; pReply; pReply=pReply->m_next){
+        if(pReply->m_flagsBS.rd.started_true || pReply->m_flagsBS.rd.completing_true ||
+           pReply->m_flagsBS.rd.finishEmitted_true || pReply->m_flagsBS.rd.cleanDone_true){
+            continue;
+        }
+        if(pReply->m_flagsBS.rd.isSingleton_true){
+            // A waiting singleton is a barrier: let existing normal calls drain.
+            return m_activeCalls ? nullptr : pReply;
+        }
+        if(!pNormal){ pNormal = pReply; }
+    }
+    return pNormal;
+}
+
+
+inline void AccessManager_p::SchedulePendingInline()
+{
+    if(m_flagsBS.rd.dispatchPosted_true || m_flagsBS.rd.dispatchRunning_true || m_callbackDepth || !NextPendingInline()){
+        return;
+    }
+    m_flagsBS.wr.dispatchPosted = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    if(!QMetaObject::invokeMethod(&m_finalLoop,[this](){
+        m_flagsBS.wr.dispatchPosted = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        DispatchPendingInline();
+    },Qt::QueuedConnection)){
+        m_flagsBS.wr.dispatchPosted = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+    }
+}
+
+
+inline void AccessManager_p::DispatchPendingInline()
+{
+    if(m_flagsBS.rd.dispatchRunning_true || m_callbackDepth){ return; }
+    m_flagsBS.wr.dispatchRunning = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    const RaiiDeleter aDone([this](){
+        m_flagsBS.wr.dispatchRunning = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        SchedulePendingInline();
+    });
+    // Re-evaluate the priority after every call: a factory can enqueue another.
+    while(Reply_p* const pReply = NextPendingInline()){
+        pReply->StartInline(true);
+    }
+}
+
+
+inline void AccessManager_p::AbortPendingRepliesInline(bool a_includeBlockExit)
+{
+    struct ReplyEntry{
+        QPointer<Reply> pParent;
+        Reply_p* pReply;
+    };
+    ::std::vector<ReplyEntry> replies;
+    for(Reply_p* pReply=m_pFirst; pReply; pReply=pReply->m_next){
+        replies.push_back({QPointer<Reply>(pReply->m_pParent),pReply});
+    }
+    for(const ReplyEntry& entry : replies){
+        Reply_p* const pReply = entry.pReply;
+        if(!entry.pParent || pReply->m_flagsBS.rd.cleanDone_true ||
+           pReply->m_flagsBS.rd.finishEmitted_true ||
+           (!a_includeBlockExit && pReply->m_flagsBS.rd.active_true && pReply->m_flagsBS.rd.blockExit_true)){
+            continue;
+        }
+        // Do not start buffered requests during shutdown. Cancel them even if
+        // marked blockExit; that flag protects only already-started requests.
+        pReply->CompleteInline(true,false,false);
     }
 }
 
 
 inline void AccessManager_p::DestroyQtNetAccessManagerInline()
 {
+    CheckOwnerThreadInline();
+    if(m_flagsBS.rd.quitOngoing_true){
+        return;
+    }
+
+    if(m_callbackDepth){
+        throw ::std::runtime_error("Network shutdown must be deferred until the current callback returns");
+    }
+
+    QMetaObject::Connection connExitTimeout;
+    const RaiiDeleter aCleanup([this,&connExitTimeout](){
+        m_tmrEL.stop();
+        DisconnectMetaConnectionInline(&connExitTimeout);
+        m_flagsBS.wr.quitOngoing = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+    });
+    m_flagsBS.wr.quitOngoing = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+
     if(m_pFirst){
-        m_flagsBS.wr.quitOngoing = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
-        Reply_p *pNextReply, *pReply = m_pFirst;
-        while(pReply){
-            pNextReply = pReply->m_next;
-            if(pReply->m_flagsBS.rd.blockExit_false){
-                pReply->DisconnectAllConnectionsInline();
-                pReply->AbortInline();
-                pReply->EmitFinishedInline();
-                pReply->ResetInline();
-            }  //  if(pReply->m_flagsBS.rd.blockExit_false){
-            pReply = pNextReply;
-        }  //  while(pReply){
-        if(m_exitTimeoutMs>=0){
-            QObject::connect(&m_tmrEL, &QTimer::timeout, &m_finalLoop,[this](){
+        AbortPendingRepliesInline(false);
+        if(m_pFirst && (m_exitTimeoutMs>=0)){
+            connExitTimeout = QObject::connect(&m_tmrEL, &QTimer::timeout, &m_finalLoop,[this](){
                 m_tmrEL.stop();
-                Reply_p *pNextReply, *pReply = m_pFirst;
-                while(pReply){
-                    pNextReply = pReply->m_next;
-                    pReply->DisconnectAllConnectionsInline();
-                    pReply->AbortInline();
-                    pReply->EmitFinishedInline();
-                    pReply->ResetInline();
-                    pReply = pNextReply;
-                }  //  while(pReply){
-            });  //  QObject::connect(&tmrEL, &QTimer::timeout, &loop,[this,&loop](){
+                AbortPendingRepliesInline(true);
+            });
             m_tmrEL.setSingleShot(true);
             m_tmrEL.start(m_exitTimeoutMs);
-        }  //  if(a_timeoutMs>=0){
-        m_finalLoop.exec();
-        m_flagsBS.wr.quitOngoing = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        }
+        // Do not enter a nested event loop if all replies are already cleaned.
+        if(m_pFirst){
+            m_finalLoop.exec();
+        }
+        // The thread's event loop may have been stopped externally.
+        // Never discard a nonempty reply list or delete its network manager.
+        if(m_pFirst){
+            throw ::std::runtime_error("Network cleanup interrupted with pending replies");
+        }
     }  //  if(m_pFirst){
 
     m_pLast = m_pFirst = nullptr;
-    delete m_pQtNetAccessManager;
+    QNetworkAccessManager* const pQtNetAccessManager = m_pQtNetAccessManager;
     m_pQtNetAccessManager = nullptr;
+    delete pQtNetAccessManager;
 }
-
 
 /*///////////////////////////////////////////////////////////////////////////////////////////////////////////////*/
 
@@ -272,14 +488,39 @@ AccessManager::AccessManager()
 }
 
 
+Reply* AccessManager::AnyRestCall(int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc)
+{
+    m_data_p->CheckOwnerThreadInline();
+    if(m_data_p->m_flagsBS.rd.quitOngoing_true){
+        throw ::std::runtime_error("Network manager shutdown is ongoing");
+    }
+    if(!m_data_p->m_pQtNetAccessManager){
+        throw ::std::runtime_error("Network manager is not available");
+    }
+    if(!a_restCallFnc){
+        throw ::std::invalid_argument("Empty REST call factory");
+    }
+    Reply* const pRetReply = new Reply(m_data_p,a_timeoutMs,a_isSingleton,a_restCallFnc);
+    // Preserve immediate creation when no exclusive barrier exists.
+    if(m_data_p->NextPendingInline()==pRetReply->m_data_p){
+        try{
+            pRetReply->m_data_p->StartInline(false);
+        }
+        catch(...){
+            delete pRetReply;
+            throw;
+        }
+    }
+    else{
+        m_data_p->SchedulePendingInline();
+    }
+    return pRetReply;
+}
+
+
 Reply* AccessManager::AnyRestCall(int a_timeoutMs, const TypeRestCall& a_restCallFnc)
 {
-    QNetworkReply* const pQtNetReply = a_restCallFnc(m_data_p->m_pQtNetAccessManager);
-    if(!pQtNetReply){
-        throw ::std::runtime_error("Unable to create Qt QNetworkReply");
-    }
-    Reply* const pRetReply = new Reply(m_data_p,pQtNetReply,a_timeoutMs);
-    return pRetReply;
+    return AnyRestCall(a_timeoutMs,false,a_restCallFnc);
 }
 
 
@@ -289,8 +530,19 @@ Reply* AccessManager::AnyRestCall(const TypeRestCall& a_restCallFnc)
 }
 
 
+Reply* AccessManager::AnyRestCall(bool a_isSingleton,const TypeRestCall& a_restCallFnc)
+{
+    return AnyRestCall(-1,a_isSingleton,a_restCallFnc);
+}
+
+
 void AccessManager::RestartNetAccessManager()
 {
+    m_data_p->CheckOwnerThreadInline();
+    // Do not create a second manager from a reentrant shutdown callback.
+    if(m_data_p->m_flagsBS.rd.quitOngoing_true){
+        return;
+    }
     m_data_p->DestroyQtNetAccessManagerInline();
     m_data_p->m_pQtNetAccessManager = new QNetworkAccessManager();
 }
@@ -328,16 +580,17 @@ Reply::~Reply()
 }
 
 
-Reply::Reply(AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, QNetworkReply* CPPUTILS_ARG_NN a_pQtNetReply, int a_timeoutMs)
+Reply::Reply(AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc)
 :
-    m_data_p(new Reply_p(this,a_pAccsMngr,a_pQtNetReply,a_timeoutMs))
+    m_data_p(new Reply_p(this,a_pAccsMngr,a_timeoutMs,a_isSingleton,a_restCallFnc))
 {
 }
 
 
 void Reply::Abort()
 {
-    m_data_p->AbortInline();
+    m_data_p->m_pParentAccessMngr->CheckOwnerThreadInline();
+    m_data_p->CompleteInline(true,false,false);
 }
 
 
@@ -356,6 +609,19 @@ int Reply::timeoutMs()const noexcept
 bool Reply::isTimedOut()const noexcept
 {
     return static_cast<bool>(m_data_p->m_flagsBS.rd.hasTimeout_true);
+}
+
+
+bool Reply::isSingleton()const noexcept
+{
+    return static_cast<bool>(m_data_p->m_flagsBS.rd.isSingleton_true);
+}
+
+
+bool Reply::isPending()const noexcept
+{
+    return m_data_p->m_flagsBS.rd.started_false && m_data_p->m_flagsBS.rd.completing_false &&
+           m_data_p->m_flagsBS.rd.finishEmitted_false && m_data_p->m_flagsBS.rd.cleanDone_false;
 }
 
 
@@ -389,15 +655,17 @@ Reply_p::~Reply_p()
 }
 
 
-Reply_p::Reply_p(Reply* CPPUTILS_ARG_NN a_pParent,AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, QNetworkReply* CPPUTILS_ARG_NN a_pQtNetReply, int a_timeoutMs)
+Reply_p::Reply_p(Reply* CPPUTILS_ARG_NN a_pParent,AccessManager_p* CPPUTILS_ARG_NN a_pAccsMngr, int a_timeoutMs, bool a_isSingleton, const TypeRestCall& a_restCallFnc)
     :
     m_pParent(a_pParent),
     m_finishArg(a_pParent),
     m_pParentAccessMngr(a_pAccsMngr),
-    m_pQtNetReply(a_pQtNetReply),
-    m_timeoutMs(a_timeoutMs)
+    m_pQtNetReply(nullptr),
+    m_timeoutMs(a_timeoutMs),
+    m_restCallFnc(a_restCallFnc)
 {
     m_flagsBS.wr_all = CPPUTILS_BISTATE_MAKE_ALL_BITS_FALSE;
+    if(a_isSingleton){ m_flagsBS.wr.isSingleton = CPPUTILS_BISTATE_MAKE_BITS_TRUE; }
     m_next = nullptr;
     if(m_pParentAccessMngr->m_pLast){
         m_pParentAccessMngr->m_pLast->m_next = this;
@@ -407,34 +675,66 @@ Reply_p::Reply_p(Reply* CPPUTILS_ARG_NN a_pParent,AccessManager_p* CPPUTILS_ARG_
     }
     m_prev = m_pParentAccessMngr->m_pLast;
     m_pParentAccessMngr->m_pLast = this;
+}
 
-    m_connFinished = ::QObject::connect(m_pQtNetReply,&QNetworkReply::finished,m_pParent,[this](){
-        const RaiiDeleter aDltr([this](){
-            ResetInline();
-        });
-        m_flagsBS.wr.abortOrFinishCalled = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
-        m_flagsBS.wr.blockExit = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
-        m_flagsBS.wr.hasRealFinish = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
-        DisconnectAllConnectionsInline();
-        if(m_timeoutTimer.isActive()){
-            m_timeoutTimer.stop();
+
+inline void Reply_p::StartInline(bool a_deferred)
+{
+    AccessManager_p* const pAccessMngr = m_pParentAccessMngr;
+    m_flagsBS.wr.started = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    m_flagsBS.wr.active = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    m_flagsBS.wr.starting = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
+    ++pAccessMngr->m_activeCalls;
+    if(m_flagsBS.rd.isSingleton_true){ pAccessMngr->m_flagsBS.wr.singletonActive = CPPUTILS_BISTATE_MAKE_BITS_TRUE; }
+    ++pAccessMngr->m_callbackDepth;
+    const RaiiDeleter aDone([pAccessMngr](){
+        --pAccessMngr->m_callbackDepth;
+        pAccessMngr->SchedulePendingInline();
+    });
+    TypeRestCall restCallFnc = ::std::move(m_restCallFnc);
+    try{
+        m_pQtNetReply = restCallFnc(pAccessMngr->m_pQtNetAccessManager);
+        if(!m_pQtNetReply){
+            throw ::std::runtime_error("Unable to create Qt QNetworkReply");
         }
-        EmitFinishedInline();
+    }
+    catch(const ::std::exception& a_error){
+        m_flagsBS.wr.starting = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        if(!a_deferred){ throw; }
+        m_pQtNetReply = new PendingErrorReply(QNetworkReply::UnknownNetworkError,
+                                             QString::fromUtf8(a_error.what()));
+        CompleteInline(false,false,false);
+        return;
+    }
+    catch(...){
+        m_flagsBS.wr.starting = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+        if(!a_deferred){ throw; }
+        m_pQtNetReply = new PendingErrorReply(QNetworkReply::UnknownNetworkError,
+                                             QStringLiteral("REST call factory failed"));
+        CompleteInline(false,false,false);
+        return;
+    }
+    m_flagsBS.wr.starting = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
+
+    m_connFinished = QObject::connect(m_pQtNetReply,&QNetworkReply::finished,m_pParent,[this](){
+        CompleteInline(false,false,true);
     });
 
-    if(m_timeoutMs>=0){
-        m_connTimeout = QObject::connect(&(m_timeoutTimer),&QTimer::timeout,m_pParent,[this](){
-            const RaiiDeleter aDltr([this](){
-                ResetInline();
-            });
-            m_flagsBS.wr.blockExit = CPPUTILS_BISTATE_MAKE_BITS_FALSE;
-            m_flagsBS.wr.hasTimeout = CPPUTILS_BISTATE_MAKE_BITS_TRUE;
-            DisconnectAllConnectionsInline();
-            AbortInline();
-            EmitFinishedInline();
+    if(m_timeoutMs>=0 && m_flagsBS.rd.abortRequested_false && !m_pQtNetReply->isFinished()){
+        m_timeoutTimer.setSingleShot(true);
+        m_connTimeout = QObject::connect(&m_timeoutTimer,&QTimer::timeout,m_pParent,[this](){
+            CompleteInline(true,true,false);
         });
         m_timeoutTimer.start(m_timeoutMs);
-    }  //  if(m_timeout>=0){
+    }
+
+    // Never emit finished synchronously before AnyRestCall returns its handle.
+    if(m_flagsBS.rd.abortRequested_true || m_pQtNetReply->isFinished()){
+        QMetaObject::invokeMethod(m_pParent,[this](){
+            if(m_flagsBS.rd.abortRequested_true){ CompleteInline(true,false,false); }
+            else{ CompleteInline(false,false,true); }
+        },Qt::QueuedConnection);
+    }
 }
 
 
@@ -619,16 +919,27 @@ QTUTILS_EXPORT QByteArray HttpRequestMethodToByteArray(const QHttpServerRequest:
 
 bool QuCoreNetReplyArgV02_p::Reset() noexcept
 {
-    if((--(m_count))<1){
-        if(m_pReply){
-            ::qtutils::core::network::Reply* const pReply = m_pReply;
-            m_pReply = nullptr;
+    if((--m_count)!=0){
+        return false;
+    }
+    ::qtutils::core::network::Reply* const pReply = m_pReply.data();
+    m_pReply.clear();
+    if(pReply){
+        if(QThread::currentThread()==pReply->thread()){
             pReply->m_data_p->CleanDataInline();
             pReply->deleteLater();
-            return true;
-        }  //  if(m_pReply){
-    }  //  if((--(m_count))<1){
-    return false;
+        }
+        else{
+            // A queued signal argument may release its last reference in
+            // another thread. Only clean Qt objects in their owning thread.
+            QMetaObject::invokeMethod(pReply,[pReply](){
+                pReply->m_data_p->CleanDataInline();
+                pReply->deleteLater();
+            },Qt::QueuedConnection);
+        }
+    }
+    // The last reference owns destruction of this control block.
+    return true;
 }
 
 
@@ -639,7 +950,9 @@ QuCoreNetReplyArgV02::~QuCoreNetReplyArgV02() noexcept
 {
     if(m_data_p){
         if(m_data_p->Reset()){
-            delete m_data_p;
+            ::qtutils::core::network::QuCoreNetReplyArgV02_p* const data_p = m_data_p;
+            m_data_p = nullptr;
+            delete data_p;
         }
     }  //  if(m_data_p){
 }
@@ -678,7 +991,9 @@ QuCoreNetReplyArgV02& QuCoreNetReplyArgV02::operator=(const QuCoreNetReplyArgV02
     if(m_data_p!=(a_cM.m_data_p)){
         if(m_data_p){
             if(m_data_p->Reset()){
-                delete m_data_p;
+                ::qtutils::core::network::QuCoreNetReplyArgV02_p* const data_p = m_data_p;
+                m_data_p = nullptr;
+                delete data_p;
             }  //  if(m_data_p->Reset()){
         }  //  if(m_data_p){
 
@@ -704,7 +1019,7 @@ QuCoreNetReplyArgV02& QuCoreNetReplyArgV02::operator=(QuCoreNetReplyArgV02&& a_m
 ::qtutils::core::network::Reply* QuCoreNetReplyArgV02::get()const noexcept
 {
     if(m_data_p){
-        return m_data_p->m_pReply;
+        return m_data_p->m_pReply.data();
     }
     return nullptr;
 }
